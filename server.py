@@ -230,27 +230,50 @@ def top_volume():
         return jsonify({"error": str(e)}), 500
 
 
-@app.route("/historical", methods=["POST"])
+@app.route("/historical", methods=["GET", "POST", "OPTIONS"])
+@app.route("/api/historical", methods=["GET", "POST", "OPTIONS"])
 def historical():
-    """Fetches real OHLC (+ optional OI) candles from Zerodha Kite Connect."""
+    """Fetches real OHLC (+ optional OI) candles via GET query params or POST JSON."""
+    if request.method == "OPTIONS":
+        return ("", 204)
+
     data = request.get_json(silent=True) or {}
-    api_key = data.get("api_key") or KITE_API_KEY
-    access_token = data.get("access_token")
-    symbol = (data.get("symbol") or "").strip().upper()
-    interval = (data.get("interval") or "day").strip()
-    from_date = data.get("from_date")
-    to_date = data.get("to_date")
+
+    api_key = (
+        data.get("api_key")
+        or request.args.get("api_key")
+        or request.headers.get("X-Kite-Api-Key")
+        or KITE_API_KEY
+    ).strip()
+
+    access_token = (
+        data.get("access_token")
+        or request.args.get("access_token")
+        or request.headers.get("X-Kite-Access-Token")
+        or ""
+    ).strip()
+
+    symbol = (data.get("symbol") or request.args.get("symbol") or "").strip().upper()
+    interval = (data.get("interval") or request.args.get("interval") or "day").strip()
+    from_date = data.get("from_date") or request.args.get("from_date") or request.args.get("from")
+    to_date = data.get("to_date") or request.args.get("to_date") or request.args.get("to")
+    oi_flag = data.get("oi") if "oi" in data else request.args.get("oi", "false")
+    oi = str(oi_flag).lower() in ("true", "1", "yes")
 
     if not api_key or not access_token:
         return jsonify({"error": "Missing api_key or access_token"}), 400
     if not from_date or not to_date:
-        return jsonify({"error": "Missing from_date or to_date (YYYY-MM-DD)"}), 400
+        return jsonify({"error": "Missing from/from_date or to/to_date (YYYY-MM-DD)"}), 400
 
     try:
         kite = get_kite_client(api_key, access_token)
         ensure_instruments_loaded(kite)
 
-        token = INSTRUMENT_CACHE["token_map"].get(symbol) or data.get("instrument_token")
+        token = (
+            INSTRUMENT_CACHE["token_map"].get(symbol)
+            or data.get("instrument_token")
+            or request.args.get("instrument_token")
+        )
         if not token:
             return jsonify({"error": f"Instrument token not found for '{symbol}'."}), 404
 
@@ -259,7 +282,7 @@ def historical():
             from_date=from_date,
             to_date=to_date,
             interval=interval,
-            oi=bool(data.get("oi", False)),
+            oi=oi,
         )
         formatted = []
         for c in candles:
@@ -282,7 +305,6 @@ def historical():
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
