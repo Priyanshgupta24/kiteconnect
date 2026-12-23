@@ -35,7 +35,7 @@ INSTRUMENT_TOKENS = {
 
 @app.route("/", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "service": "Drishtify / DEPTH Research Kite Proxy"})
+    return jsonify({"status": "ok", "service": "Algo Research Kite Proxy"})
 
 
 @app.route("/auth", methods=["POST"])
