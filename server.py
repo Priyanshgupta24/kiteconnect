@@ -63,14 +63,32 @@ def auth():
 
 @app.route("/callback", methods=["GET"])
 def callback():
-    """Optional Kite Redirect URL handler that forwards request_token to your frontend."""
+    """Exchanges request_token immediately and prints the daily access_token on screen."""
     req_token = request.args.get("request_token")
     if not req_token:
         return "Missing request_token in callback URL.", 400
+
+    # If FRONTEND_URL is set, keep redirecting to it
     if FRONTEND_URL:
         return redirect(f"{FRONTEND_URL}?request_token={req_token}")
-    return f"Authentication code received: <b>{req_token}</b><br>Copy and paste this into your portal."
 
+    try:
+        kite = KiteConnect(api_key=KITE_API_KEY)
+        session = kite.generate_session(req_token, api_secret=KITE_API_SECRET)
+        access_token = session["access_token"]
+        return (
+            f"<h3>Login Successful</h3>"
+            f"<p><b>Request Token:</b> {req_token}</p>"
+            f"<p><b>Access Token:</b> <b style='font-size:16px'>{access_token}</b></p>"
+            f"<p>Copy and paste the Access Token into your portal (valid until 6:00 AM IST).</p>"
+        )
+    except Exception as e:
+        return (
+            f"<h3>Token Exchange Failed</h3>"
+            f"<p><b>Request Token:</b> {req_token}</p>"
+            f"<p><b>Error:</b> {str(e)}</p>"
+            f"<p>Check that KITE_API_KEY and KITE_API_SECRET in Render Environment Variables match your active Kite app.</p>"
+        ), 400
 
 @app.route("/historical", methods=["POST"])
 def historical():
