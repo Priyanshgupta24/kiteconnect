@@ -1,56 +1,93 @@
 import os
+import time
 from datetime import datetime
-from flask import Flask, request, jsonify, redirect
+from flask import Flask, request, jsonify
 from flask_cors import CORS
 from kiteconnect import KiteConnect
 
 app = Flask(__name__)
-# Restrict origins to your private frontend URL later if desired
 CORS(app)
 
-KITE_API_KEY = os.environ.get("KITE_API_KEY", "")
-KITE_API_SECRET = os.environ.get("KITE_API_SECRET", "")
-FRONTEND_URL = os.environ.get("FRONTEND_URL", "")
+KITE_API_KEY = os.environ.get("KITE_API_KEY", "").strip()
+KITE_API_SECRET = os.environ.get("KITE_API_SECRET", "").strip()
 
-# Add more NSE instrument tokens as needed from https://api.kite.trade/instruments/NSE
-INSTRUMENT_TOKENS = {
-    "RELIANCE": 738561,
-    "TCS": 2953217,
-    "HDFCBANK": 341249,
-    "INFY": 408065,
-    "ICICIBANK": 1270529,
-    "SBIN": 779521,
-    "LT": 2939649,
-    "INDIGO": 2865921,
-    "TATAMOTORS": 884737,
-    "ITC": 424961,
-    "BHARTIARTL": 2714625,
-    "KOTAKBANK": 492033,
-    "AXISBANK": 1510401,
-    "ASIANPAINT": 60417,
-    "NIFTY 50": 256265,
-    "NIFTY BANK": 260105,
+# In-memory caches
+INSTRUMENT_CACHE = {
+    "date": None,          # YYYY-MM-DD of last fetch
+    "token_map": {},       # tradingsymbol -> instrument_token
+    "tick_map": {},        # tradingsymbol -> tick_size
+    "eq_symbols": [],      # list of "NSE:SYMBOL" for EQ stocks
 }
+
+TOP_VOLUME_CACHE = {
+    "timestamp": 0,        # epoch seconds
+    "data": [],            # top 50 list
+}
+
+TOP_VOLUME_TTL_SECONDS = 60  # cache scroller results for 60s
+
+
+def get_kite_client(api_key=None, access_token=None):
+    key = (api_key or KITE_API_KEY).strip()
+    kite = KiteConnect(api_key=key)
+    if access_token:
+        kite.set_access_token(access_token.strip())
+    return kite
+
+
+def ensure_instruments_loaded(kite):
+    """Loads NSE instruments once per day into memory (like kit_kat_model.py)."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    if INSTRUMENT_CACHE["date"] == today and INSTRUMENT_CACHE["token_map"]:
+        return
+
+    instruments = kite.instruments("NSE")
+    token_map = {}
+    tick_map = {}
+    eq_symbols = []
+
+    for inst in instruments:
+        sym = inst.get("tradingsymbol", "")
+        token = inst.get("instrument_token")
+        if not sym or token is None:
+            continue
+
+        token_map[sym.upper()] = int(token)
+        tick_map[sym.upper()] = inst.get("tick_size", 0.05)
+
+        # Keep standard equity stocks for the top-volume scroller
+        if inst.get("instrument_type") == "EQ" and inst.get("segment") == "NSE":
+            eq_symbols.append(f"NSE:{sym}")
+
+    INSTRUMENT_CACHE["date"] = today
+    INSTRUMENT_CACHE["token_map"] = token_map
+    INSTRUMENT_CACHE["tick_map"] = tick_map
+    INSTRUMENT_CACHE["eq_symbols"] = eq_symbols
 
 
 @app.route("/", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "service": "Algo Research Kite Proxy"})
+    return jsonify({
+        "status": "ok",
+        "service": "Algo Research Kite Proxy",
+        "instruments_cached": len(INSTRUMENT_CACHE["token_map"]),
+        "cache_date": INSTRUMENT_CACHE["date"],
+    })
 
 
 @app.route("/auth", methods=["POST"])
 def auth():
     """Exchanges a one-time request_token for a daily access_token."""
     data = request.get_json(silent=True) or {}
-    api_key = data.get("api_key") or KITE_API_KEY
-    api_secret = data.get("api_secret") or KITE_API_SECRET
-    request_token = data.get("request_token")
+    api_key = (data.get("api_key") or KITE_API_KEY).strip()
+    api_secret = (data.get("api_secret") or KITE_API_SECRET).strip()
+    request_token = (data.get("request_token") or "").strip()
 
     if not api_key or not api_secret or not request_token:
         return jsonify({"error": "Missing api_key, api_secret, or request_token"}), 400
 
     try:
-        kite = KiteConnect(api_key=api_key)
+        kite = get_kite_client(api_key)
         session = kite.generate_session(request_token, api_secret=api_secret)
         return jsonify({
             "access_token": session["access_token"],
@@ -67,12 +104,9 @@ def callback():
     if not req_token:
         return "Missing request_token in callback URL.", 400
 
-    api_key = KITE_API_KEY.strip()
-    api_secret = KITE_API_SECRET.strip()
-
     try:
-        kite = KiteConnect(api_key=api_key)
-        session = kite.generate_session(req_token, api_secret=api_secret)
+        kite = get_kite_client(KITE_API_KEY)
+        session = kite.generate_session(req_token, api_secret=KITE_API_SECRET)
         access_token = session["access_token"]
         return (
             f"<h3>Login Successful</h3>"
@@ -83,8 +117,118 @@ def callback():
         return (
             f"<h3>Token Exchange Failed</h3>"
             f"<p><b>Error:</b> {str(e)}</p>"
-            f"<p><b>Key used (first 4 chars):</b> {api_key[:4]}... (length {len(api_key)})</p>"
+            f"<p><b>Key used (first 4 chars):</b> {KITE_API_KEY[:4]}... (length {len(KITE_API_KEY)})</p>"
         ), 400
+
+
+@app.route("/instruments", methods=["POST"])
+def instruments():
+    """Returns the cached NSE tradingsymbol -> instrument_token list (optional search)."""
+    data = request.get_json(silent=True) or {}
+    api_key = data.get("api_key") or KITE_API_KEY
+    access_token = data.get("access_token")
+    query = (data.get("query") or "").strip().upper()
+
+    if not api_key or not access_token:
+        return jsonify({"error": "Missing api_key or access_token"}), 400
+
+    try:
+        kite = get_kite_client(api_key, access_token)
+        ensure_instruments_loaded(kite)
+        token_map = INSTRUMENT_CACHE["token_map"]
+
+        if query:
+            filtered = {k: v for k, v in token_map.items() if query in k}
+            return jsonify({"count": len(filtered), "instruments": filtered})
+
+        return jsonify({
+            "count": len(token_map),
+            "cache_date": INSTRUMENT_CACHE["date"],
+            "instruments": token_map,
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/top-volume", methods=["POST"])
+def top_volume():
+    """Fetches NSE market quotes in batches and returns the top 50 stocks by volume."""
+    data = request.get_json(silent=True) or {}
+    api_key = data.get("api_key") or KITE_API_KEY
+    access_token = data.get("access_token")
+    limit = int(data.get("limit", 50))
+    force_refresh = bool(data.get("force_refresh", False))
+
+    if not api_key or not access_token:
+        return jsonify({"error": "Missing api_key or access_token"}), 400
+
+    now = time.time()
+    if (
+        not force_refresh
+        and TOP_VOLUME_CACHE["data"]
+        and (now - TOP_VOLUME_CACHE["timestamp"] < TOP_VOLUME_TTL_SECONDS)
+    ):
+        return jsonify({
+            "cached": True,
+            "count": min(limit, len(TOP_VOLUME_CACHE["data"])),
+            "tickers": TOP_VOLUME_CACHE["data"][:limit],
+        })
+
+    try:
+        kite = get_kite_client(api_key, access_token)
+        ensure_instruments_loaded(kite)
+
+        eq_symbols = INSTRUMENT_CACHE["eq_symbols"]
+        quotes_collected = []
+
+        # Kite quote() supports up to 500 instruments per call
+        batch_size = 500
+        for i in range(0, len(eq_symbols), batch_size):
+            batch = eq_symbols[i : i + batch_size]
+            try:
+                batch_quotes = kite.quote(batch)
+                for key, q in batch_quotes.items():
+                    sym = key.replace("NSE:", "")
+                    ohlc = q.get("ohlc") or {}
+                    last_price = q.get("last_price", 0)
+                    prev_close = ohlc.get("close", 0) or last_price
+                    pct_change = (
+                        ((last_price - prev_close) / prev_close) * 100
+                        if prev_close
+                        else 0.0
+                    )
+                    quotes_collected.append({
+                        "symbol": sym,
+                        "instrument_token": q.get("instrument_token"),
+                        "last_price": last_price,
+                        "volume": q.get("volume", 0) or 0,
+                        "change_pct": round(pct_change, 2),
+                        "high": ohlc.get("high"),
+                        "low": ohlc.get("low"),
+                    })
+            except Exception:
+                # Skip a failing batch rather than aborting the whole scroller
+                continue
+
+            # Gentle pacing for Kite's quote rate limit
+            if i + batch_size < len(eq_symbols):
+                time.sleep(0.35)
+
+        # Sort descending by volume
+        quotes_collected.sort(key=lambda x: x["volume"], reverse=True)
+        top_list = quotes_collected[:100]  # store top 100 so limit<=100 is instant
+
+        TOP_VOLUME_CACHE["timestamp"] = now
+        TOP_VOLUME_CACHE["data"] = top_list
+
+        return jsonify({
+            "cached": False,
+            "count": min(limit, len(top_list)),
+            "tickers": top_list[:limit],
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
 
 @app.route("/historical", methods=["POST"])
 def historical():
@@ -94,19 +238,22 @@ def historical():
     access_token = data.get("access_token")
     symbol = (data.get("symbol") or "").strip().upper()
     interval = (data.get("interval") or "day").strip()
-    from_date = data.get("from_date")  # Format: YYYY-MM-DD
-    to_date = data.get("to_date")      # Format: YYYY-MM-DD
+    from_date = data.get("from_date")
+    to_date = data.get("to_date")
 
     if not api_key or not access_token:
         return jsonify({"error": "Missing api_key or access_token"}), 400
-
-    token = INSTRUMENT_TOKENS.get(symbol) or data.get("instrument_token")
-    if not token:
-        return jsonify({"error": f"Instrument token not found for '{symbol}'."}), 404
+    if not from_date or not to_date:
+        return jsonify({"error": "Missing from_date or to_date (YYYY-MM-DD)"}), 400
 
     try:
-        kite = KiteConnect(api_key=api_key)
-        kite.set_access_token(access_token)
+        kite = get_kite_client(api_key, access_token)
+        ensure_instruments_loaded(kite)
+
+        token = INSTRUMENT_CACHE["token_map"].get(symbol) or data.get("instrument_token")
+        if not token:
+            return jsonify({"error": f"Instrument token not found for '{symbol}'."}), 404
+
         candles = kite.historical_data(
             instrument_token=int(token),
             from_date=from_date,
@@ -114,7 +261,6 @@ def historical():
             interval=interval,
             oi=bool(data.get("oi", False)),
         )
-        # Convert datetime objects to ISO strings for JSON
         formatted = []
         for c in candles:
             dt = c["date"].isoformat() if isinstance(c["date"], datetime) else str(c["date"])
@@ -127,7 +273,13 @@ def historical():
                 "volume": c["volume"],
                 "oi": c.get("oi"),
             })
-        return jsonify({"symbol": symbol, "interval": interval, "candles": formatted})
+        return jsonify({
+            "symbol": symbol,
+            "instrument_token": int(token),
+            "tick_size": INSTRUMENT_CACHE["tick_map"].get(symbol, 0.05),
+            "interval": interval,
+            "candles": formatted,
+        })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
