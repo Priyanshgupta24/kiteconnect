@@ -346,13 +346,24 @@ def options_oi_snapshot():
             keys = ["NFO:" + r["tradingsymbol"] for r in contracts[i:i+500]]
             quotes.update(kite.quote(keys))
 
-        calls, puts = [], []
+        calls, puts, chain = [], [], []
         for contract in contracts:
             quote = quotes.get("NFO:" + contract["tradingsymbol"], {})
             if quote.get("oi") is None:
                 return jsonify(error="Incomplete options quotes; PCR unavailable."), 502
             item = {"strike": float(contract["strike"]), "oi": float(quote["oi"])}
             (calls if contract["instrument_type"] == "CE" else puts).append(item)
+            previous = (quote.get("ohlc") or {}).get("close")
+            last = quote.get("last_price")
+            change_pct = ((last - previous) / previous * 100
+                          if last is not None and previous else None)
+            chain.append({
+                "symbol": contract["tradingsymbol"],
+                "strike": item["strike"], "type": contract["instrument_type"],
+                "oi": item["oi"], "last_price": last, "previous_close": previous,
+                "change_pct": round(change_pct, 2) if change_pct is not None else None,
+                "volume": quote.get("volume"),
+            })
         call_oi = sum(r["oi"] for r in calls)
         put_oi = sum(r["oi"] for r in puts)
         if not calls or not puts or call_oi <= 0:
@@ -364,6 +375,7 @@ def options_oi_snapshot():
             max_call_strike=max(calls, key=lambda r: r["oi"])["strike"],
             max_put_strike=max(puts, key=lambda r: r["oi"])["strike"],
             quoted_contracts=len(calls)+len(puts), total_contracts=len(contracts),
+            chain=chain,
         )
     except Exception:
         return jsonify(error="Kite options request failed. Check the session and retry."), 502
