@@ -306,6 +306,69 @@ def historical():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+# Independent options OI / PCR route and cache
+from zoneinfo import ZoneInfo
+
+OPTIONS_OI_CACHE = {"date": None, "rows": []}
+
+
+@app.route("/api/options-oi", methods=["POST"])
+def options_oi_snapshot():
+    data = request.get_json(silent=True) or {}
+    symbol = str(data.get("symbol") or "").strip().upper()
+    api_key = (data.get("api_key") or KITE_API_KEY).strip()
+    access_token = str(data.get("access_token") or "").strip()
+    if not symbol or not api_key or not access_token:
+        return jsonify(error="Symbol, API key and access token are required."), 400
+
+    underlying = {"NIFTY 50": "NIFTY", "BANK NIFTY": "BANKNIFTY"}.get(symbol, symbol)
+    now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    try:
+        kite = get_kite_client(api_key, access_token)
+        if OPTIONS_OI_CACHE["date"] != now.date():
+            rows = kite.instruments("NFO")
+            OPTIONS_OI_CACHE.update(date=now.date(), rows=rows)
+
+        contracts = [
+            r for r in OPTIONS_OI_CACHE["rows"]
+            if (r.get("name") or "").upper() == underlying
+            and r.get("instrument_type") in ("CE", "PE")
+            and r.get("expiry") and r["expiry"] >= now.date()
+        ]
+        if not contracts:
+            return jsonify(error="No current NSE options for this symbol."), 404
+        expiry = min(r["expiry"] for r in contracts)
+        contracts = [r for r in contracts if r["expiry"] == expiry]
+        quotes = {}
+        for i in range(0, len(contracts), 500):
+            if i:
+                time.sleep(1)
+            keys = ["NFO:" + r["tradingsymbol"] for r in contracts[i:i+500]]
+            quotes.update(kite.quote(keys))
+
+        calls, puts = [], []
+        for contract in contracts:
+            quote = quotes.get("NFO:" + contract["tradingsymbol"], {})
+            if quote.get("oi") is None:
+                return jsonify(error="Incomplete options quotes; PCR unavailable."), 502
+            item = {"strike": float(contract["strike"]), "oi": float(quote["oi"])}
+            (calls if contract["instrument_type"] == "CE" else puts).append(item)
+        call_oi = sum(r["oi"] for r in calls)
+        put_oi = sum(r["oi"] for r in puts)
+        if not calls or not puts or call_oi <= 0:
+            return jsonify(error="Insufficient OI to calculate PCR."), 502
+        return jsonify(
+            symbol=symbol, expiry=expiry.isoformat(),
+            as_of=datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(),
+            call_oi=call_oi, put_oi=put_oi, pcr=round(put_oi/call_oi, 3),
+            max_call_strike=max(calls, key=lambda r: r["oi"])["strike"],
+            max_put_strike=max(puts, key=lambda r: r["oi"])["strike"],
+            quoted_contracts=len(calls)+len(puts), total_contracts=len(contracts),
+        )
+    except Exception:
+        return jsonify(error="Kite options request failed. Check the session and retry."), 502
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port)
