@@ -469,6 +469,43 @@ def journal_close_trade(trade_id, exit_price, reason="Full exit"):
     close(db.transaction())
 
 
+# Journal HTTP handlers. Register this blueprint only within the application's
+# authorized access layer. It is deliberately not mounted on the public app.
+from flask import Blueprint
+
+journal_api = Blueprint('journal_api', __name__, url_prefix='/api/journal')
+
+
+@journal_api.route('/trades', methods=['GET', 'POST'])
+def journal_trades_api():
+    try:
+        if request.method == 'GET':
+            limit = request.args.get('limit', 50, type=int)
+            return jsonify(trades=journal_list_trades(limit))
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(error='A trade object is required.'), 400
+        return jsonify(id=journal_save_trade(data)), 201
+    except (ValueError, TypeError):
+        return jsonify(error='Invalid trade details.'), 400
+    except Exception:
+        return jsonify(error='Journal storage is unavailable.'), 503
+
+
+@journal_api.route('/trades/<trade_id>/close', methods=['POST'])
+def journal_close_api(trade_id):
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify(error='Invalid exit details.'), 400
+    try:
+        journal_close_trade(trade_id, data.get('exit_price'), data.get('reason') or 'Full exit')
+        return jsonify(status='closed')
+    except (ValueError, TypeError):
+        return jsonify(error='Invalid exit or trade already closed.'), 400
+    except Exception:
+        return jsonify(error='Journal storage is unavailable.'), 503
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port)
