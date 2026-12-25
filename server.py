@@ -381,6 +381,94 @@ def options_oi_snapshot():
         return jsonify(error="Kite options request failed. Check the session and retry."), 502
 
 
+# Trade journal persistence. Existing Kite routes are independent of this section.
+# Requires google-cloud-firestore and a Firestore client available to the runtime.
+from datetime import timezone
+from math import isfinite
+
+
+def journal_db():
+    from google.cloud import firestore
+    return firestore.Client()
+
+
+def journal_price(value, label):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} must be a positive number.") from None
+    if not isfinite(number) or number <= 0:
+        raise ValueError(f"{label} must be a positive number.")
+    return number
+
+
+def journal_save_trade(data):
+    symbol = str(data.get("symbol") or "").strip().upper()
+    side = str(data.get("side") or "").strip().lower()
+    if not symbol or side not in ("buy", "sell"):
+        raise ValueError("A symbol and buy/sell side are required.")
+    entry = journal_price(data.get("entry"), "Entry")
+    stop = journal_price(data.get("stop"), "Stop")
+    targets = [journal_price(v, "Target") for v in data.get("targets", [])]
+    if not targets:
+        raise ValueError("At least one target is required.")
+    if side == "buy" and (stop >= entry or any(t <= entry for t in targets)):
+        raise ValueError("Buy targets must be above entry and stop below entry.")
+    if side == "sell" and (stop <= entry or any(t >= entry for t in targets)):
+        raise ValueError("Sell targets must be below entry and stop above entry.")
+    now = datetime.now(timezone.utc)
+    record = {
+        "symbol": symbol, "side": side, "entry": entry, "stop": stop,
+        "targets": targets, "horizon": str(data.get("horizon") or "Swing"),
+        "status": "open", "created_at": now, "updated_at": now,
+        "commentary": str(data.get("commentary") or ""), "exits": [],
+    }
+    ref = journal_db().collection("trades").document()
+    ref.set(record)
+    return ref.id
+
+
+def journal_get_trade(trade_id):
+    snap = journal_db().collection("trades").document(trade_id).get()
+    return {**snap.to_dict(), "id": snap.id} if snap.exists else None
+
+
+def journal_list_trades(limit=50):
+    query = journal_db().collection("trades").order_by("created_at", direction="DESCENDING")
+    return [{**snap.to_dict(), "id": snap.id} for snap in query.limit(max(1, min(int(limit), 500))).stream()]
+
+
+def journal_pnl(trade, price):
+    """Price-only return in percent, before fees and slippage."""
+    price = journal_price(price, "Price")
+    entry = journal_price(trade.get("entry"), "Entry")
+    sign = 1 if trade.get("side") == "buy" else -1
+    return round(sign * (price - entry) / entry * 100, 2)
+
+
+def journal_close_trade(trade_id, exit_price, reason="Full exit"):
+    from google.cloud import firestore
+    price = journal_price(exit_price, "Exit price")
+    db = journal_db()
+    ref = db.collection("trades").document(trade_id)
+
+    @firestore.transactional
+    def close(transaction):
+        snap = ref.get(transaction=transaction)
+        if not snap.exists:
+            raise ValueError("Trade not found.")
+        trade = snap.to_dict()
+        if trade.get("status") != "open":
+            raise ValueError("Trade is already closed.")
+        transaction.update(ref, {
+            "status": "closed", "exit_price": price, "exit_reason": str(reason),
+            "realized_pnl_pct": journal_pnl(trade, price),
+            "updated_at": datetime.now(timezone.utc),
+        })
+
+    close(db.transaction())
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port)
