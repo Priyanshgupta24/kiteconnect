@@ -390,7 +390,7 @@ from uuid import uuid4
 
 def journal_db():
     import psycopg
-    return psycopg.connect(os.environ['DATABASE_URL'])
+    return psycopg.connect(os.environ['postgresql://depth_research_journal_user:kDNEyV40NNrFuQmUGAuIF0amRBzLMcvr@dpg-dcne4vkipgvc73c83vc0-a/depth_research_journal'])
 
 
 def journal_schema(db):
