@@ -489,7 +489,8 @@ def journal_trades_api():
         return jsonify(id=journal_save_trade(data)), 201
     except (ValueError, TypeError):
         return jsonify(error='Invalid trade details.'), 400
-    except Exception:
+    except Exception as exc:
+        app.logger.error('Journal trades request failed: %s', type(exc).__name__)
         return jsonify(error='Journal storage is unavailable.'), 503
 
 
@@ -503,7 +504,8 @@ def journal_close_api(trade_id):
         return jsonify(status='closed')
     except (ValueError, TypeError):
         return jsonify(error='Invalid exit or trade already closed.'), 400
-    except Exception:
+    except Exception as exc:
+        app.logger.error('Journal close request failed: %s', type(exc).__name__)
         return jsonify(error='Journal storage is unavailable.'), 503
 
 
