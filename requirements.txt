@@ -2,4 +2,4 @@ flask
 flask-cors
 kiteconnect
 gunicorn
-google-cloud-firestore
+psycopg[binary]
