@@ -506,6 +506,9 @@ def journal_close_api(trade_id):
         return jsonify(error='Journal storage is unavailable.'), 503
 
 
+app.register_blueprint(journal_api)
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port)
