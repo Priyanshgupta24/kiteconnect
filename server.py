@@ -574,6 +574,54 @@ def journal_close_api(trade_id):
 app.register_blueprint(journal_api)
 
 
+# Saved Kite access token (PostgreSQL-backed)
+def session_schema(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS kite_saved_session (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        access_token TEXT NOT NULL,
+        saved_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )''')
+
+
+@app.route("/api/session", methods=["GET", "POST", "DELETE", "OPTIONS"])
+def saved_session_api():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    try:
+        with journal_db() as db:
+            session_schema(db)
+            if request.method == "GET":
+                row = db.execute(
+                    "SELECT access_token, saved_at FROM kite_saved_session WHERE id = 1"
+                ).fetchone()
+                if not row:
+                    return jsonify(access_token="", saved_at=None)
+                return jsonify(
+                    access_token=row[0],
+                    saved_at=row[1].isoformat() if row[1] else None,
+                )
+            if request.method == "POST":
+                data = request.get_json(silent=True) or {}
+                access_token = str(data.get("access_token") or "").strip()
+                if not access_token:
+                    return jsonify(error="Access token is required."), 400
+                now = datetime.now(timezone.utc)
+                db.execute(
+                    """INSERT INTO kite_saved_session (id, access_token, saved_at)
+                       VALUES (1, %s, %s)
+                       ON CONFLICT (id) DO UPDATE
+                       SET access_token = EXCLUDED.access_token,
+                           saved_at = EXCLUDED.saved_at""",
+                    (access_token, now),
+                )
+                return jsonify(status="saved", saved_at=now.isoformat())
+            db.execute("DELETE FROM kite_saved_session WHERE id = 1")
+            return jsonify(status="cleared")
+    except Exception as exc:
+        app.logger.error("Session storage failed: %s", type(exc).__name__)
+        return jsonify(error="Session storage is unavailable."), 503
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port)
