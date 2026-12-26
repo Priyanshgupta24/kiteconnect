@@ -382,7 +382,7 @@ def options_oi_snapshot():
 
 
 # Trade journal persistence. Existing Kite routes are independent of this section.
-# Requires google-cloud-firestore and a Firestore client available to the runtime.
+# PostgreSQL-backed trade journal.
 from datetime import timezone
 from math import isfinite
 from uuid import uuid4
@@ -428,8 +428,10 @@ def journal_save_trade(data):
         raise ValueError('Sell targets must be below entry and stop above entry.')
     now = datetime.now(timezone.utc).isoformat()
     trade = dict(symbol=symbol, side=side, entry=entry, stop=stop, targets=targets,
-                 horizon=str(data.get('horizon') or 'Swing'), status='open',
-                 created_at=now, updated_at=now, commentary=str(data.get('commentary') or ''), exits=[])
+                 horizon=str(data.get('horizon') or 'Swing'), interval=str(data.get('interval') or ''),
+                 status='open', created_at=now, updated_at=now,
+                 commentary=str(data.get('commentary') or ''), exits=[],
+                 marks=[dict(price=entry, at=now)])
     trade_id = str(uuid4())
     with journal_db() as db:
         journal_schema(db)
@@ -444,11 +446,14 @@ def journal_get_trade(trade_id):
     return {**row[0], 'id': trade_id} if row else None
 
 
-def journal_list_trades(limit=50):
+def journal_list_trades(limit=50, offset=0):
     limit = max(1, min(int(limit), 500))
+    offset = max(0, int(offset))
     with journal_db() as db:
         journal_schema(db)
-        rows = db.execute('SELECT id, payload FROM journal_trades ORDER BY created_at DESC, id DESC LIMIT %s', (limit,)).fetchall()
+        rows = db.execute("""SELECT id, payload FROM journal_trades
+            WHERE payload->>'deleted_at' IS NULL
+            ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s""", (limit, offset)).fetchall()
     return [{**payload, 'id': trade_id} for trade_id, payload in rows]
 
 
@@ -467,8 +472,12 @@ def journal_close_trade(trade_id, exit_price, reason='Full exit'):
         if not row or row[0].get('status') != 'open':
             raise ValueError('Trade not found or already closed.')
         trade = row[0]
+        if trade.get('deleted_at'):
+            raise ValueError('Trade was removed.')
+        now = datetime.now(timezone.utc).isoformat()
+        trade.setdefault('marks', [dict(price=trade['entry'], at=trade.get('created_at') or now)]).append(dict(price=price, at=now))
         trade.update(status='closed', exit_price=price, exit_reason=str(reason),
-                     realized_pnl_pct=journal_pnl(trade, price), updated_at=datetime.now(timezone.utc).isoformat())
+                     realized_pnl_pct=journal_pnl(trade, price), updated_at=now)
         db.execute('UPDATE journal_trades SET payload = %s WHERE id = %s', (Jsonb(trade), trade_id))
 
 
@@ -477,12 +486,65 @@ from flask import Blueprint
 journal_api = Blueprint('journal_api', __name__, url_prefix='/api/journal')
 
 
+def journal_update_record(trade_id, action, price=None):
+    from psycopg.types.json import Jsonb
+    with journal_db() as db:
+        journal_schema(db)
+        row = db.execute('SELECT payload FROM journal_trades WHERE id = %s FOR UPDATE', (trade_id,)).fetchone()
+        if not row:
+            return False
+        trade = row[0]
+        now = datetime.now(timezone.utc).isoformat()
+        if action == 'remove':
+            trade['deleted_at'] = now
+        elif action == 'restore':
+            trade.pop('deleted_at', None)
+        elif action == 'mark':
+            if trade.get('status') != 'open' or trade.get('deleted_at'):
+                raise ValueError('Only open trades can be updated.')
+            price = journal_price(price, 'Mark price')
+            trade.setdefault('marks', [dict(price=trade['entry'], at=trade.get('created_at') or now)]).append(dict(price=price, at=now))
+        trade['updated_at'] = now
+        db.execute('UPDATE journal_trades SET payload = %s WHERE id = %s', (Jsonb(trade), trade_id))
+    return True
+
+
+@journal_api.route('/trades/<trade_id>', methods=['DELETE'])
+def journal_remove_api(trade_id):
+    try:
+        if not journal_update_record(trade_id, 'remove'):
+            return jsonify(error='Trade not found.'), 404
+        return jsonify(status='removed')
+    except Exception as exc:
+        app.logger.error('Journal removal failed: %s', type(exc).__name__)
+        return jsonify(error='Journal storage is unavailable.'), 503
+
+
+@journal_api.route('/trades/<trade_id>/<action>', methods=['POST'])
+def journal_update_api(trade_id, action):
+    if action not in ('mark', 'restore'):
+        return jsonify(error='Unknown action.'), 404
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify(error='Invalid details.'), 400
+    try:
+        if not journal_update_record(trade_id, action, data.get('price')):
+            return jsonify(error='Trade not found.'), 404
+        return jsonify(status='updated')
+    except (ValueError, TypeError):
+        return jsonify(error='Invalid trade update.'), 400
+    except Exception as exc:
+        app.logger.error('Journal update failed: %s', type(exc).__name__)
+        return jsonify(error='Journal storage is unavailable.'), 503
+
+
 @journal_api.route('/trades', methods=['GET', 'POST'])
 def journal_trades_api():
     try:
         if request.method == 'GET':
             limit = request.args.get('limit', 50, type=int)
-            return jsonify(trades=journal_list_trades(limit))
+            offset = request.args.get('offset', 0, type=int)
+            return jsonify(trades=journal_list_trades(limit, offset))
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return jsonify(error='A trade object is required.'), 400
