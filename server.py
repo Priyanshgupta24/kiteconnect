@@ -385,131 +385,88 @@ def options_oi_snapshot():
 # Requires google-cloud-firestore and a Firestore client available to the runtime.
 from datetime import timezone
 from math import isfinite
-from uuid import uuid4
 
 
 def journal_db():
-    import psycopg
-    return psycopg.connect(os.environ['DATABASE_URL'])
-
-
-def journal_schema(db):
-    db.execute('''CREATE TABLE IF NOT EXISTS journal_trades (
-        id TEXT PRIMARY KEY,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        payload JSONB NOT NULL
-    )''')
+    from google.cloud import firestore
+    return firestore.Client()
 
 
 def journal_price(value, label):
     try:
         number = float(value)
     except (TypeError, ValueError):
-        raise ValueError(f'{label} must be a positive number.') from None
+        raise ValueError(f"{label} must be a positive number.") from None
     if not isfinite(number) or number <= 0:
-        raise ValueError(f'{label} must be a positive number.')
+        raise ValueError(f"{label} must be a positive number.")
     return number
 
 
 def journal_save_trade(data):
-    from psycopg.types.json import Jsonb
-    symbol = str(data.get('symbol') or '').strip().upper()
-    side = str(data.get('side') or '').strip().lower()
-    if not symbol or side not in ('buy', 'sell'):
-        raise ValueError('A symbol and buy/sell side are required.')
-    entry = journal_price(data.get('entry'), 'Entry')
-    stop = journal_price(data.get('stop'), 'Stop')
-    targets = [journal_price(v, 'Target') for v in data.get('targets', [])]
+    symbol = str(data.get("symbol") or "").strip().upper()
+    side = str(data.get("side") or "").strip().lower()
+    if not symbol or side not in ("buy", "sell"):
+        raise ValueError("A symbol and buy/sell side are required.")
+    entry = journal_price(data.get("entry"), "Entry")
+    stop = journal_price(data.get("stop"), "Stop")
+    targets = [journal_price(v, "Target") for v in data.get("targets", [])]
     if not targets:
-        raise ValueError('At least one target is required.')
-    if side == 'buy' and (stop >= entry or any(t <= entry for t in targets)):
-        raise ValueError('Buy targets must be above entry and stop below entry.')
-    if side == 'sell' and (stop <= entry or any(t >= entry for t in targets)):
-        raise ValueError('Sell targets must be below entry and stop above entry.')
-    now = datetime.now(timezone.utc).isoformat()
-    trade = dict(symbol=symbol, side=side, entry=entry, stop=stop, targets=targets,
-                 horizon=str(data.get('horizon') or 'Swing'), status='open',
-                 created_at=now, updated_at=now, commentary=str(data.get('commentary') or ''), exits=[])
-    trade_id = str(uuid4())
-    with journal_db() as db:
-        journal_schema(db)
-        db.execute('INSERT INTO journal_trades (id, payload) VALUES (%s, %s)', (trade_id, Jsonb(trade)))
-    return trade_id
+        raise ValueError("At least one target is required.")
+    if side == "buy" and (stop >= entry or any(t <= entry for t in targets)):
+        raise ValueError("Buy targets must be above entry and stop below entry.")
+    if side == "sell" and (stop <= entry or any(t >= entry for t in targets)):
+        raise ValueError("Sell targets must be below entry and stop above entry.")
+    now = datetime.now(timezone.utc)
+    record = {
+        "symbol": symbol, "side": side, "entry": entry, "stop": stop,
+        "targets": targets, "horizon": str(data.get("horizon") or "Swing"),
+        "status": "open", "created_at": now, "updated_at": now,
+        "commentary": str(data.get("commentary") or ""), "exits": [],
+    }
+    ref = journal_db().collection("trades").document()
+    ref.set(record)
+    return ref.id
 
 
 def journal_get_trade(trade_id):
-    with journal_db() as db:
-        journal_schema(db)
-        row = db.execute('SELECT payload FROM journal_trades WHERE id = %s', (trade_id,)).fetchone()
-    return {**row[0], 'id': trade_id} if row else None
+    snap = journal_db().collection("trades").document(trade_id).get()
+    return {**snap.to_dict(), "id": snap.id} if snap.exists else None
 
 
 def journal_list_trades(limit=50):
-    limit = max(1, min(int(limit), 500))
-    with journal_db() as db:
-        journal_schema(db)
-        rows = db.execute('SELECT id, payload FROM journal_trades ORDER BY created_at DESC, id DESC LIMIT %s', (limit,)).fetchall()
-    return [{**payload, 'id': trade_id} for trade_id, payload in rows]
+    query = journal_db().collection("trades").order_by("created_at", direction="DESCENDING")
+    return [{**snap.to_dict(), "id": snap.id} for snap in query.limit(max(1, min(int(limit), 500))).stream()]
 
 
 def journal_pnl(trade, price):
-    price = journal_price(price, 'Price')
-    entry = journal_price(trade.get('entry'), 'Entry')
-    return round((1 if trade.get('side') == 'buy' else -1) * (price - entry) / entry * 100, 2)
+    """Price-only return in percent, before fees and slippage."""
+    price = journal_price(price, "Price")
+    entry = journal_price(trade.get("entry"), "Entry")
+    sign = 1 if trade.get("side") == "buy" else -1
+    return round(sign * (price - entry) / entry * 100, 2)
 
 
-def journal_close_trade(trade_id, exit_price, reason='Full exit'):
-    from psycopg.types.json import Jsonb
-    price = journal_price(exit_price, 'Exit price')
-    with journal_db() as db:
-        journal_schema(db)
-        row = db.execute('SELECT payload FROM journal_trades WHERE id = %s FOR UPDATE', (trade_id,)).fetchone()
-        if not row or row[0].get('status') != 'open':
-            raise ValueError('Trade not found or already closed.')
-        trade = row[0]
-        trade.update(status='closed', exit_price=price, exit_reason=str(reason),
-                     realized_pnl_pct=journal_pnl(trade, price), updated_at=datetime.now(timezone.utc).isoformat())
-        db.execute('UPDATE journal_trades SET payload = %s WHERE id = %s', (Jsonb(trade), trade_id))
+def journal_close_trade(trade_id, exit_price, reason="Full exit"):
+    from google.cloud import firestore
+    price = journal_price(exit_price, "Exit price")
+    db = journal_db()
+    ref = db.collection("trades").document(trade_id)
 
+    @firestore.transactional
+    def close(transaction):
+        snap = ref.get(transaction=transaction)
+        if not snap.exists:
+            raise ValueError("Trade not found.")
+        trade = snap.to_dict()
+        if trade.get("status") != "open":
+            raise ValueError("Trade is already closed.")
+        transaction.update(ref, {
+            "status": "closed", "exit_price": price, "exit_reason": str(reason),
+            "realized_pnl_pct": journal_pnl(trade, price),
+            "updated_at": datetime.now(timezone.utc),
+        })
 
-from flask import Blueprint
-
-journal_api = Blueprint('journal_api', __name__, url_prefix='/api/journal')
-
-
-@journal_api.route('/trades', methods=['GET', 'POST'])
-def journal_trades_api():
-    try:
-        if request.method == 'GET':
-            limit = request.args.get('limit', 50, type=int)
-            return jsonify(trades=journal_list_trades(limit))
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            return jsonify(error='A trade object is required.'), 400
-        return jsonify(id=journal_save_trade(data)), 201
-    except (ValueError, TypeError):
-        return jsonify(error='Invalid trade details.'), 400
-    except Exception as exc:
-        app.logger.error('Journal trades request failed: %s', type(exc).__name__)
-        return jsonify(error='Journal storage is unavailable.'), 503
-
-
-@journal_api.route('/trades/<trade_id>/close', methods=['POST'])
-def journal_close_api(trade_id):
-    data = request.get_json(silent=True) or {}
-    if not isinstance(data, dict):
-        return jsonify(error='Invalid exit details.'), 400
-    try:
-        journal_close_trade(trade_id, data.get('exit_price'), data.get('reason') or 'Full exit')
-        return jsonify(status='closed')
-    except (ValueError, TypeError):
-        return jsonify(error='Invalid exit or trade already closed.'), 400
-    except Exception as exc:
-        app.logger.error('Journal close request failed: %s', type(exc).__name__)
-        return jsonify(error='Journal storage is unavailable.'), 503
-
-
-app.register_blueprint(journal_api)
+    close(db.transaction())
 
 
 if __name__ == "__main__":
