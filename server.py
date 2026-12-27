@@ -486,6 +486,53 @@ from flask import Blueprint
 journal_api = Blueprint('journal_api', __name__, url_prefix='/api/journal')
 
 
+@journal_api.route('/refresh-prices', methods=['POST'])
+def journal_refresh_prices_api():
+    from psycopg.types.json import Jsonb
+    data = request.get_json(silent=True) or {}
+    access_token = str(data.get('access_token') or '').strip()
+    if not access_token:
+        return jsonify(error='A current Kite session is required to refresh prices.'), 400
+    try:
+        with journal_db() as db:
+            journal_schema(db)
+            rows = db.execute("""SELECT id, payload FROM journal_trades
+                WHERE payload->>'status' = 'open' AND payload->>'deleted_at' IS NULL""").fetchall()
+        symbols = sorted({str(payload.get('symbol') or '').strip().upper()
+                          for _, payload in rows if str(payload.get('symbol') or '').strip()})
+        if not symbols:
+            return jsonify(updated=0, skipped=0, prices={})
+        kite = get_kite_client(access_token=access_token)
+        keys = ['NSE:' + symbol for symbol in symbols]
+        quotes = kite.ltp(keys)
+        as_of = datetime.now(timezone.utc).isoformat()
+        prices = {}
+        for symbol in symbols:
+            quote = quotes.get('NSE:' + symbol) or {}
+            try:
+                price = journal_price(quote.get('last_price'), 'Market price')
+            except ValueError:
+                continue
+            prices[symbol] = price
+        updated = 0
+        with journal_db() as db:
+            journal_schema(db)
+            for trade_id, payload in rows:
+                symbol = str(payload.get('symbol') or '').strip().upper()
+                price = prices.get(symbol)
+                if price is None:
+                    continue
+                payload.setdefault('marks', []).append(dict(price=price, at=as_of, source='kite_quote'))
+                payload.update(last_price=price, price_as_of=as_of, updated_at=as_of)
+                db.execute('UPDATE journal_trades SET payload = %s WHERE id = %s',
+                           (Jsonb(payload), trade_id))
+                updated += 1
+        return jsonify(updated=updated, skipped=len(rows)-updated, prices=prices, as_of=as_of)
+    except Exception as exc:
+        app.logger.error('Journal quote refresh failed: %s', type(exc).__name__)
+        return jsonify(error='Could not refresh open trade prices from Kite.'), 502
+
+
 def journal_update_record(trade_id, action, price=None):
     from psycopg.types.json import Jsonb
     with journal_db() as db:
